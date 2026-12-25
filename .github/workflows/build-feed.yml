@@ -1,4 +1,4 @@
-name: Build APK Feed
+name: Build APK/IPK Feed
 
 on:
   schedule:
@@ -7,6 +7,7 @@ on:
   push:
     paths:
       - 'feeds/**'
+      - 'scripts/**'
       - '.github/workflows/build-feed.yml'
 
 permissions:
@@ -17,78 +18,114 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
 
-      # 1. 准备 apk-tools（Ubuntu 默认没有 apk 命令）
-      - name: Install apk-tools (static binary)
+      # 1. 安装 mikefarah/yq，确保 YAML 解析行为一致
+      - name: Install yq
         run: |
-          APK_TOOLS_VER="2.14.6-r3"
-          ALPINE_VER="v3.21"
-          curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VER}/main/x86_64/apk-tools-static-${APK_TOOLS_VER}.apk" \
-            -o /tmp/apk-tools-static.apk
-          tar -xzf /tmp/apk-tools-static.apk -C /tmp 2>/dev/null || true
-          sudo cp /tmp/sbin/apk.static /usr/local/bin/apk
-          sudo chmod +x /usr/local/bin/apk
-          apk --version
+          sudo wget -qO /usr/local/bin/yq \
+            https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          sudo chmod +x /usr/local/bin/yq
+          yq --version
 
-      # 2. 发现 feeds/ 下所有包描述文件
-      - name: Discover feeds
-        id: discover
+      # 2. 遍历 feeds/*.yml，拉取每个包的最新 .apk / .ipk
+      - name: Fetch all feeds
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "feeds<<EOF" >> $GITHUB_OUTPUT
-          for f in feeds/*.yml; do
+          mkdir -p staging/apk staging/ipk
+          shopt -s nullglob
+
+          for f in feeds/*.yml feeds/*.yaml; do
             name=$(yq -r '.name' "$f")
             repo=$(yq -r '.repo' "$f")
-            pattern=$(yq -r '.asset_pattern' "$f")
-            echo "$name|$repo|$pattern" >> $GITHUB_OUTPUT
-          done
-          echo "EOF" >> $GITHUB_OUTPUT
+            arch=$(yq -r '.arch // "all"' "$f")
+            apk_pat=$(yq -r '.assets.apk // ""' "$f")
+            ipk_pat=$(yq -r '.assets.ipk // ""' "$f")
 
-      # 3. 拉取每个包的最新 .apk
-      - name: Fetch packages
-        run: |
-          mkdir -p staging
-          while IFS='|' read -r name repo pattern; do
-            [ -z "$name" ] && continue
-            echo "::group::Fetching $name from $repo"
-            gh api "repos/$repo/releases/latest" \
-              --jq ".assets[] | select(.name | test(\"$pattern\")) | .browser_download_url" \
-              | while read url; do
-                  wget -q "$url" -P staging/
-                done
+            echo "::group::Fetching $name from $repo (arch=$arch)"
+            urls=$(gh api "repos/$repo/releases/latest" \
+              --jq '.assets[] | "\(.name)\t\(.browser_download_url)"' 2>/dev/null || true)
+
+            if [ -z "$urls" ]; then
+              echo "WARN: no assets found for $repo"
+              echo "::endgroup::"
+              continue
+            fi
+
+            while IFS=$'\t' read -r aname aurl; do
+              [ -z "$aname" ] && continue
+
+              if [ -n "$apk_pat" ] && [[ "$aname" == $apk_pat ]]; then
+                mkdir -p "staging/apk/${arch}"
+                wget -q "$aurl" -P "staging/apk/${arch}/"
+                echo "  apk: $aname"
+              fi
+
+              if [ -n "$ipk_pat" ] && [[ "$aname" == $ipk_pat ]]; then
+                mkdir -p "staging/ipk/${arch}"
+                wget -q "$aurl" -P "staging/ipk/${arch}/"
+                echo "  ipk: $aname"
+              fi
+            done <<< "$urls"
             echo "::endgroup::"
-          done <<< "${{ steps.discover.outputs.feeds }}"
-          ls -la staging/
+          done
 
-      - name: Check signing key format
-        run: |
-          printf '%s\n' "${{ secrets.FEED_SIGN_KEY }}" > /tmp/check.pem
-          head -1 /tmp/check.pem | grep -q 'PRIVATE KEY' \
-            || { echo "ERROR: FEED_SIGN_KEY 不是私钥或换行损坏"; exit 1; }
-          rm -f /tmp/check.pem
+          find staging -type f | sort
 
-      - name: Build signed index
+      # 3. 启动 Alpine chroot，自动获取当前可用的 apk-tools
+      - uses: jirutka/setup-alpine@v1
+        with:
+          branch: v3.21
+          packages: >-
+            apk-tools
+
+      # 4. 按架构生成已签名的 apk 索引 packages.adb
+      - name: Build apk indexes
+        shell: alpine.sh {0}
+        env:
+          SIGN_KEY: ${{ secrets.FEED_SIGN_KEY }}
         run: |
-          printf '%s\n' "${{ secrets.FEED_SIGN_KEY }}" > /tmp/feed-private.pem
+          printf '%s\n' "$SIGN_KEY" > /tmp/feed-private.pem
           chmod 600 /tmp/feed-private.pem
-          apk mkndx \
-            --allow-untrusted \
-            --sign-key /tmp/feed-private.pem \
-            --output staging/packages.adb \
-            staging/*.apk
+
+          head -1 /tmp/feed-private.pem | grep -q 'PRIVATE KEY' \
+            || { echo "ERROR: FEED_SIGN_KEY 格式异常或换行损坏"; exit 1; }
+
+          for d in staging/apk/*/; do
+            [ -d "$d" ] || continue
+            [ -n "$(ls -A "$d" 2>/dev/null)" ] || continue
+
+            echo "::group::Indexing $d"
+            apk mkndx \
+              --allow-untrusted \
+              --sign-key /tmp/feed-private.pem \
+              --output "${d}packages.adb" \
+              "${d}"*.apk
+
+            apk adbdump "${d}packages.adb" | grep -q '# sig' \
+              || { echo "ERROR: 未签名: $d"; exit 1; }
+            echo "::endgroup::"
+          done
+
           rm -f /tmp/feed-private.pem
 
-      - name: Publish public key with feed
+      # 5. 按架构生成 ipk 索引 Packages / Packages.gz
+      - name: Build ipk indexes
+        run: |
+          for d in staging/ipk/*/; do
+            [ -d "$d" ] || continue
+            [ -n "$(ls -A "$d" 2>/dev/null)" ] || continue
+            python3 scripts/ipk-index.py "$d"
+          done
+
+      # 6. 公钥随源一起发布
+      - name: Copy public key
         run: cp keys/feed.pem staging/feed.pem
 
-      # 5. 验证签名可被信任（失败则中止发布）
-      - name: Verify index signature
-        run: |
-          apk adbdump staging/packages.adb | grep -q '# sig' \
-            || { echo "ERROR: index is not signed"; exit 1; }
-
-      # 6. 发布到 gh-pages
+      # 7. 发布到 GitHub Pages
       - name: Deploy to GitHub Pages
         uses: peaceiris/actions-gh-pages@v4
         with:
@@ -96,3 +133,21 @@ jobs:
           publish_dir: ./staging
           publish_branch: gh-pages
           keep_files: true
+
+      # 8. 远程服务器部署（以后启用，先注释）
+      # - name: Deploy to remote server
+      #   env:
+      #     SSH_HOST: ${{ secrets.SSH_HOST }}
+      #     SSH_USER: ${{ secrets.SSH_USER }}
+      #     SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+      #     DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+      #   run: |
+      #     mkdir -p ~/.ssh
+      #     printf '%s\n' "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_deploy
+      #     chmod 600 ~/.ssh/id_deploy
+      #     printf '%s\n' "${{ secrets.SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+      #     chmod 644 ~/.ssh/known_hosts
+      #     rsync -avz --delete \
+      #       -e "ssh -i ~/.ssh/id_deploy -p $SSH_PORT -o StrictHostKeyChecking=yes" \
+      #       staging/ "$SSH_USER@$SSH_HOST:$DEPLOY_PATH"
+      #     rm -f ~/.ssh/id_deploy

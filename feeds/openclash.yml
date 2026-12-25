@@ -1,0 +1,6 @@
+name: luci-app-openclash
+repo: vernesong/OpenClash
+arch: all
+assets:
+  apk: "*.apk"
+  ipk: "*.ipk"

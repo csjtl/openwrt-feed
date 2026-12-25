@@ -1,0 +1,6 @@
+name: luci-app-passwall
+repo: xiaorouji/openwrt-passwall
+arch: all
+assets:
+  apk: "*.apk"
+  ipk: "*.ipk"
