@@ -21,14 +21,15 @@ jobs:
       - uses: actions/checkout@v4
 
       # 1. 准备 apk-tools（Ubuntu 默认没有 apk 命令）
-      - name: Install apk-tools
+      - name: Install apk-tools (static binary)
         run: |
-          sudo apt-get update && sudo apt-get install -y apk-tools || {
-            # 备选：从 Alpine 镜像提取 apk 静态二进制
-            wget -q https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/apk-tools-static-2.14.4-r0.apk
-            tar -xzf apk-tools-static-*.apk -C /tmp 2>/dev/null || true
-            sudo cp /tmp/sbin/apk /usr/local/bin/apk
-          }
+          APK_TOOLS_VER="2.14.6-r3"
+          ALPINE_VER="v3.21"
+          curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VER}/main/x86_64/apk-tools-static-${APK_TOOLS_VER}.apk" \
+            -o /tmp/apk-tools-static.apk
+          tar -xzf /tmp/apk-tools-static.apk -C /tmp 2>/dev/null || true
+          sudo cp /tmp/sbin/apk.static /usr/local/bin/apk
+          sudo chmod +x /usr/local/bin/apk
           apk --version
 
       # 2. 发现 feeds/ 下所有包描述文件
