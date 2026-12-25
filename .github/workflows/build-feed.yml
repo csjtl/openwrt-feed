@@ -2,7 +2,7 @@ name: Build APK/IPK Feed
 
 on:
   schedule:
-    - cron: '0 3 * * *'          # 每天自动检查上游 Release
+    - cron: '0 3 * * *'
   workflow_dispatch:
   push:
     paths:
@@ -22,7 +22,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 1. 安装 mikefarah/yq，确保 YAML 解析行为一致
       - name: Install yq
         run: |
           sudo wget -qO /usr/local/bin/yq \
@@ -30,7 +29,6 @@ jobs:
           sudo chmod +x /usr/local/bin/yq
           yq --version
 
-      # 2. 遍历 feeds/*.yml，拉取每个包的最新 .apk / .ipk
       - name: Fetch all feeds
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -75,16 +73,15 @@ jobs:
 
           find staging -type f | sort
 
-      # 3. 启动 Alpine chroot，自动获取当前可用的 apk-tools
-      - uses: jirutka/setup-alpine@v1
-        with:
-          branch: v3.21
-          packages: >-
-            apk-tools
+      # 直接下载静态 apk 二进制，不再依赖 jirutka/setup-alpine
+      - name: Install apk.static
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/quickjs-ng/apk-for-ci/refs/heads/master/apk.static" \
+            -o /usr/local/bin/apk
+          chmod +x /usr/local/bin/apk
+          apk --version
 
-      # 4. 按架构生成已签名的 apk 索引 packages.adb
       - name: Build apk indexes
-        shell: alpine.sh {0}
         env:
           SIGN_KEY: ${{ secrets.FEED_SIGN_KEY }}
         run: |
@@ -112,7 +109,6 @@ jobs:
 
           rm -f /tmp/feed-private.pem
 
-      # 5. 按架构生成 ipk 索引 Packages / Packages.gz
       - name: Build ipk indexes
         run: |
           for d in staging/ipk/*/; do
@@ -121,11 +117,9 @@ jobs:
             python3 scripts/ipk-index.py "$d"
           done
 
-      # 6. 公钥随源一起发布
       - name: Copy public key
         run: cp keys/feed.pem staging/feed.pem
 
-      # 7. 发布到 GitHub Pages
       - name: Deploy to GitHub Pages
         uses: peaceiris/actions-gh-pages@v4
         with:
@@ -134,20 +128,6 @@ jobs:
           publish_branch: gh-pages
           keep_files: true
 
-      # 8. 远程服务器部署（以后启用，先注释）
+      # 远程服务器部署（以后启用，先注释）
       # - name: Deploy to remote server
-      #   env:
-      #     SSH_HOST: ${{ secrets.SSH_HOST }}
-      #     SSH_USER: ${{ secrets.SSH_USER }}
-      #     SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
-      #     DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
-      #   run: |
-      #     mkdir -p ~/.ssh
-      #     printf '%s\n' "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_deploy
-      #     chmod 600 ~/.ssh/id_deploy
-      #     printf '%s\n' "${{ secrets.SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
-      #     chmod 644 ~/.ssh/known_hosts
-      #     rsync -avz --delete \
-      #       -e "ssh -i ~/.ssh/id_deploy -p $SSH_PORT -o StrictHostKeyChecking=yes" \
-      #       staging/ "$SSH_USER@$SSH_HOST:$DEPLOY_PATH"
-      #     rm -f ~/.ssh/id_deploy
+      #   ...
