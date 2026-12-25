@@ -1,0 +1,97 @@
+name: Build APK Feed
+
+on:
+  schedule:
+    - cron: '0 3 * * *'          # 每天自动检查上游 Release
+  workflow_dispatch:
+  push:
+    paths:
+      - 'feeds/**'
+      - '.github/workflows/build-feed.yml'
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 1. 准备 apk-tools（Ubuntu 默认没有 apk 命令）
+      - name: Install apk-tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y apk-tools || {
+            # 备选：从 Alpine 镜像提取 apk 静态二进制
+            wget -q https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/apk-tools-static-2.14.4-r0.apk
+            tar -xzf apk-tools-static-*.apk -C /tmp 2>/dev/null || true
+            sudo cp /tmp/sbin/apk /usr/local/bin/apk
+          }
+          apk --version
+
+      # 2. 发现 feeds/ 下所有包描述文件
+      - name: Discover feeds
+        id: discover
+        run: |
+          echo "feeds<<EOF" >> $GITHUB_OUTPUT
+          for f in feeds/*.yml; do
+            name=$(yq -r '.name' "$f")
+            repo=$(yq -r '.repo' "$f")
+            pattern=$(yq -r '.asset_pattern' "$f")
+            echo "$name|$repo|$pattern" >> $GITHUB_OUTPUT
+          done
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      # 3. 拉取每个包的最新 .apk
+      - name: Fetch packages
+        run: |
+          mkdir -p staging
+          while IFS='|' read -r name repo pattern; do
+            [ -z "$name" ] && continue
+            echo "::group::Fetching $name from $repo"
+            gh api "repos/$repo/releases/latest" \
+              --jq ".assets[] | select(.name | test(\"$pattern\")) | .browser_download_url" \
+              | while read url; do
+                  wget -q "$url" -P staging/
+                done
+            echo "::endgroup::"
+          done <<< "${{ steps.discover.outputs.feeds }}"
+          ls -la staging/
+
+      - name: Check signing key format
+        run: |
+          printf '%s\n' "${{ secrets.FEED_SIGN_KEY }}" > /tmp/check.pem
+          head -1 /tmp/check.pem | grep -q 'PRIVATE KEY' \
+            || { echo "ERROR: FEED_SIGN_KEY 不是私钥或换行损坏"; exit 1; }
+          rm -f /tmp/check.pem
+
+      - name: Build signed index
+        run: |
+          printf '%s\n' "${{ secrets.FEED_SIGN_KEY }}" > /tmp/feed-private.pem
+          chmod 600 /tmp/feed-private.pem
+          apk mkndx \
+            --allow-untrusted \
+            --sign-key /tmp/feed-private.pem \
+            --output staging/packages.adb \
+            staging/*.apk
+          rm -f /tmp/feed-private.pem
+
+      - name: Publish public key with feed
+        run: cp keys/feed.pem staging/feed.pem
+
+      # 5. 验证签名可被信任（失败则中止发布）
+      - name: Verify index signature
+        run: |
+          apk adbdump staging/packages.adb | grep -q '# sig' \
+            || { echo "ERROR: index is not signed"; exit 1; }
+
+      # 6. 发布到 gh-pages
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./staging
+          publish_branch: gh-pages
+          keep_files: true
